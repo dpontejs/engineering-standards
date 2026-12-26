@@ -1,0 +1,166 @@
+# Shared CI of the apps (docs/ci.md): check → image on x86 and ARM → on main, publish and deploy.
+# What is specific to an app lives in its Makefile and scripts/smoke.sh, not here.
+name: app
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: Image name in GHCR and folder under k8s/ in the infra repo
+        type: string
+        required: true
+      node:
+        description: Install Node (the app has a front end in web/)
+        type: boolean
+        default: false
+      chromium:
+        description: Install Chromium for Playwright tests
+        type: boolean
+        default: false
+    secrets:
+      INFRA_DEPLOY_KEY:
+        description: Writes to the cluster branch of the infra repo. Only used on main
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/dpontejs/${{ inputs.app }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UV_LOCKED: 1 # fails when uv.lock is out of date, instead of updating it
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+      - if: inputs.node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: make install
+      - if: inputs.chromium
+        run: uv run playwright install --with-deps chromium
+      - run: make lint
+      - run: make test
+
+  # Native build and smoke test on each architecture, on every pull request: a broken Dockerfile never
+  # reaches main. On main, each copy is pushed for `publish` to join.
+  image:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    name: image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: docker build --build-arg GIT_SHA=$GITHUB_SHA -t $IMAGE:sha-$GITHUB_SHA-${{ matrix.arch }} .
+      - name: Smoke test
+        run: scripts/smoke.sh $IMAGE:sha-$GITHUB_SHA-${{ matrix.arch }}
+      - name: Container log
+        if: failure()
+        run: docker logs smoke
+      - name: Log in to GHCR
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push this architecture
+        if: github.ref == 'refs/heads/main'
+        run: docker push $IMAGE:sha-$GITHUB_SHA-${{ matrix.arch }}
+
+  # Runs only if both architectures passed.
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # tags and GitHub releases (semantic-release)
+      packages: write
+    # One run at a time: two merges never compute the same version.
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tags: semantic-release and git describe
+      # feat → minor, fix → patch, breaking → minor while 0.x (.releaserc.json of the app). The dry run only
+      # computes the next version; the release happens after the push, so a broken image never gets one.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - name: Next version (semantic-release dry run)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx --yes -p semantic-release@26.0.1 -p @semantic-release/exec@7.1.0 -p conventional-changelog-conventionalcommits@10.4.1 semantic-release --dry-run
+      # 0.2.0 on a release commit; 0.2.0+2 two commits after it (no feat/fix in between).
+      - name: Version labels
+        run: |
+          if [ -f .next-version ]; then VERSION=$(cat .next-version)
+          else VERSION=$(git describe --tags --match 'v*' 2>/dev/null | sed -E 's/^v//; s/-([0-9]+)-g[0-9a-f]+$/+\1/'); fi
+          VERSION=${VERSION:-0.0.0+${GITHUB_SHA::7}}
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version $VERSION"
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v4
+      # :sha-<commit> never moves (rollback target); :main follows the last one. Nothing is rebuilt: this
+      # only joins both copies and adds the labels.
+      - name: Publish both architectures under the same tags
+        run: |
+          printf 'ARG IMAGE\nARG TARGETARCH\nFROM $IMAGE-$TARGETARCH\n' | docker buildx build --push \
+            --platform linux/amd64,linux/arm64 --build-arg IMAGE=$IMAGE:sha-$GITHUB_SHA \
+            --label org.opencontainers.image.version=$VERSION \
+            --label org.opencontainers.image.revision=$GITHUB_SHA \
+            --label org.opencontainers.image.created=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+            -t $IMAGE:sha-$GITHUB_SHA -t $IMAGE:main $([ -f .next-version ] && echo "-t $IMAGE:$VERSION") -
+      - name: Release (tag + GitHub release with the commits)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx --yes -p semantic-release@26.0.1 -p @semantic-release/exec@7.1.0 -p conventional-changelog-conventionalcommits@10.4.1 semantic-release
+      # Flux applies infra's `cluster` branch: pinning this commit there is the deploy. The key cannot
+      # write to infra's main.
+      - uses: actions/checkout@v7
+        with:
+          repository: dpontejs/infra
+          ref: cluster
+          ssh-key: ${{ secrets.INFRA_DEPLOY_KEY }}
+          path: infra-cluster
+      - name: Deploy to the cluster
+        working-directory: infra-cluster
+        env:
+          APP: ${{ inputs.app }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          sed -i "s|newTag: .*|newTag: sha-$GITHUB_SHA|" "k8s/$APP/kustomization.yaml"
+          git diff --quiet && exit 0
+          git commit -qam "chore: $APP em ${GITHUB_SHA::7}"
+          # Another project may publish at the same moment.
+          for _ in 1 2 3 4 5; do git push -q && exit 0; git pull -q --rebase; done
+          exit 1
