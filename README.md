@@ -16,8 +16,9 @@ standard is; CI and editor hooks check what can be checked by a machine.
 |---|---|
 | [Profiles](docs/profiles.md) | Which stack does this project use, and why? |
 | [Quality](docs/quality.md) | What must be true before code reaches `main`? |
+| [UI and UX](docs/ui.md) | How should a screen behave, and what is the evidence? |
 
-A UI/UX guide and shared CI workflows come next.
+Shared CI workflows come next.
 
 ## Where each project stands
 
