@@ -10,7 +10,7 @@ editor or agent, **GitHub** settings, or a person in **review**.
 | Types | mypy strict and TypeScript strict | CI |
 | API contract | Front-end types are generated from OpenAPI; CI fails when they are stale | CI |
 | Tests | Business rules and authorization are tested | CI, review |
-| Dependencies | Lockfile committed; Dependabot on; known vulnerabilities audited | CI, GitHub |
+| Dependencies | Lockfile committed; Dependabot alerts and updates on | GitHub |
 | Secrets | Only in the environment; secret scanning on | GitHub |
 | Structure | Routes grouped by domain; no SQL in a route handler | Review |
 | Operation | Health endpoint, useful logs, backup, uptime check | Checklist below |
@@ -85,7 +85,7 @@ Everything else goes in the pull request description.
 - [ ] `.env.example` lists every variable; the app refuses to start without the required ones
 - [ ] CI runs lint, types and tests, then builds the image and starts it as a smoke test
 - [ ] `main` protected; Dependabot and secret scanning on
-- [ ] Container runs as a non-root user and has a health check
+- [ ] Image builds for x86 and ARM, runs as a non-root user with a read-only filesystem, and has a health check
 - [ ] Logs say what failed and for which request, with no passwords, tokens or personal data
 - [ ] Backup configured, **and restored once**
 - [ ] Uptime check on the public address
